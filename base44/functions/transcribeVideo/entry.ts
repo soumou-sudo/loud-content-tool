@@ -195,13 +195,15 @@ export default async function(req) {
 }
 
 function respond(timedWords, referenceText, duration, language, engine, wordsPerSegment) {
-  const words = timedWords.map((w) => ({ ...w, language: w.language || inferLanguageFromText(w.text) }));
+  const words = timedWords
+    .filter((w) => !/(\S)\1{7,}/u.test(w.text))
+    .map((w) => ({ ...w, language: w.language || inferLanguageFromText(w.text) }));
   let segments = [];
   if (words.length) {
     const cues = wordsPerSegment > 0 ? chunkWordsByCount(words, wordsPerSegment) : buildPauseAwareCues(words);
     segments = dropRepeatedSegments(cues.map(wordsToCue).map((cue, i, arr) => extendCue(cue, arr[i + 1])));
   }
-  const finalSegments = segments.length ? segments : buildFallbackSegments(referenceText, duration);
+  const finalSegments = segments.length ? segments : buildFallbackSegments(isHallucination(referenceText) ? '' : referenceText, duration);
   return Response.json({
     success: true,
     subtitles: toSrt(finalSegments),
@@ -221,7 +223,10 @@ const HALLUCINATION_PATTERNS = [
 ];
 function isHallucination(text) {
   const t = String(text || '').trim();
-  return !t || HALLUCINATION_PATTERNS.some((re) => re.test(t)) && countWords(t) <= 8;
+  if (!t) return true;
+  // A letter repeated many times ("شوووووو…", "ؤؤؤؤؤ…") is a decoding loop, not speech.
+  if (/(\S)\1{7,}/u.test(t)) return true;
+  return HALLUCINATION_PATTERNS.some((re) => re.test(t)) && countWords(t) <= 8;
 }
 
 // Turns timed utterances into timed words: each word gets a share of its utterance's time in
