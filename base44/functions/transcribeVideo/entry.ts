@@ -39,6 +39,7 @@ export default async function(req) {
     let mimeType = 'audio/mpeg';
     let wordsPerSegment = 0;
     let requestedLanguage = '';
+    let partIndex = 0;
 
     if (contentType.includes('multipart/form-data')) {
       const formData = await req.formData();
@@ -52,6 +53,8 @@ export default async function(req) {
       const body = await req.json();
       const fileUrl = body?.file_url;
       requestedLanguage = normalizeRequestedLanguage(body?.transcription_language);
+      // Long recordings arrive as several ~5-minute parts; the daily allowance counts the recording once.
+      partIndex = Math.max(0, Math.min(500, Math.floor(Number(body?.part_index) || 0)));
       filename = body?.filename || filename;
       mimeType = body?.mime_type || mimeType;
       const requestedWords = Number(body?.words_per_segment);
@@ -92,16 +95,18 @@ export default async function(req) {
     // The run is recorded first and counted second, so parallel requests
     // cannot slip past the limit together. Users cannot edit these records.
     const usage = base44.asServiceRole.entities.TranscriptionUsage;
-    const usageRecord = await usage.create({ user_id: user.id });
-    const usedToday = await usage.count({
-      user_id: user.id,
-      created_date: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString() },
-    });
-    if (usedToday > DAILY_TRANSCRIPTION_LIMIT) {
-      await usage.delete(usageRecord.id);
-      return Response.json({
-        error: `You have reached the limit of ${DAILY_TRANSCRIPTION_LIMIT} transcriptions per 24 hours. Please try again later.`,
-      }, { status: 429 });
+    if (partIndex === 0) {
+      const usageRecord = await usage.create({ user_id: user.id });
+      const usedToday = await usage.count({
+        user_id: user.id,
+        created_date: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString() },
+      });
+      if (usedToday > DAILY_TRANSCRIPTION_LIMIT) {
+        await usage.delete(usageRecord.id);
+        return Response.json({
+          error: `You have reached the limit of ${DAILY_TRANSCRIPTION_LIMIT} transcriptions per 24 hours. Please try again later.`,
+        }, { status: 429 });
+      }
     }
 
     const safeName = mediaFile.name || filename;

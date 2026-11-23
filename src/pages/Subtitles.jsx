@@ -27,14 +27,66 @@ import { translateText } from "@/functions/translateText";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { base44 } from "@/api/base44Client";
-import { extractSpeechAudio } from "@/lib/audioExtract";
+import { extractSpeechParts } from "@/lib/audioExtract";
 
-// Large videos are fine: only a compressed speech track (about 240 KB per
-// minute) is uploaded, so the transcription service's 25 MB cap is never the
-// limit. 2 GB is the practical ceiling for decoding in a browser tab.
+// Large videos are fine: only a compressed speech track is uploaded, in ~5-minute
+// parts that are transcribed separately and joined. 2 GB is the practical
+// ceiling for decoding in a browser tab.
 const MAX_FILE_SIZE_MB = 2048;
 const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
 const TRANSCRIBE_LIMIT_BYTES = 25 * 1024 * 1024;
+const PART_CONCURRENCY = 3;     // parts transcribed at the same time
+const CUT_BATCH_WORDS = 900;    // words per subtitle-cutting request (about 6 minutes of speech)
+
+// Runs async jobs with a fixed number in flight, keeping results in order.
+async function runLimited(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); }
+  }));
+  return out;
+}
+
+// SRT helpers: shift a part's cues to its place in the full recording, and join parts.
+const toSeconds = (t) => { const [h, m, rest] = t.split(":"); const [sec, ms] = rest.split(","); return (+h) * 3600 + (+m) * 60 + (+sec) + (+ms) / 1000; };
+const toStamp = (x) => { const v = Math.max(0, x); const h = Math.floor(v / 3600), m = Math.floor((v % 3600) / 60), sec = Math.floor(v % 60), ms = Math.round((v - Math.floor(v)) * 1000) % 1000; return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")},${String(ms).padStart(3, "0")}`; };
+function parseSrt(srt) {
+  return String(srt || "").replace(/\r/g, "").split(/\n\s*\n/).map((block) => {
+    const lines = block.trim().split("\n");
+    const i = lines.findIndex((l) => l.includes("-->"));
+    if (i < 0) return null;
+    const [a, b] = lines[i].split("-->").map((x) => x.trim());
+    const text = lines.slice(i + 1).join("\n").trim();
+    return text ? { start: toSeconds(a), end: toSeconds(b), text } : null;
+  }).filter(Boolean);
+}
+function joinSrt(groups) {
+  const cues = groups.flatMap(({ srt, offset }) => parseSrt(srt).map((c) => ({ ...c, start: c.start + offset, end: c.end + offset })));
+  cues.sort((a, b) => a.start - b.start);
+  cues.forEach((c, i) => { const next = cues[i + 1]; if (next && c.end > next.start - 0.08) c.end = Math.max(c.start + 0.3, next.start - 0.08); });
+  return cues.map((c, i) => `${i + 1}\n${toStamp(c.start)} --> ${toStamp(c.end)}\n${c.text}\n`).join("\n").trim();
+}
+
+// Splits timed words into batches at the longest pause near each batch size.
+function batchWords(words) {
+  const batches = [];
+  let start = 0;
+  while (start < words.length) {
+    let end = Math.min(words.length, start + CUT_BATCH_WORDS);
+    if (end < words.length) {
+      let best = end, gap = -1;
+      for (let i = Math.max(start + 200, end - 150); i < end; i += 1) {
+        const g = words[i + 1].start - words[i].end + (/[.!?؟…]$/.test(words[i].text) ? 1 : 0);
+        if (g > gap) { gap = g; best = i + 1; }
+      }
+      end = best;
+    }
+    batches.push(words.slice(start, end));
+    start = end;
+  }
+  return batches;
+}
 
 const AGENT_STEPS = [
   { id: 1, message: "Extracting and compressing the audio track" },
@@ -84,7 +136,7 @@ export default function Subtitles() {
   const [wordsPerSentence, setWordsPerSentence] = useState(8);
   const [sectionsCount, setSectionsCount] = useState(10);
   const [timedWords, setTimedWords] = useState(null);
-  const [referenceText, setReferenceText] = useState("");
+  const [referenceText, setReferenceText] = useState([]);
   const [generatedSrt, setGeneratedSrt] = useState("");
   const [stepDetail, setStepDetail] = useState("");
   const [notice, setNotice] = useState("");
@@ -159,17 +211,28 @@ export default function Subtitles() {
     setError(null);
   };
 
-  const buildSmartSubtitles = async ({ words, reference, sourceLanguage, target }) => {
-    const response = await translateText({
-      mode: "subtitles",
-      target_language: target,
-      dialect,
-      words,
-      reference_text: reference,
-      source_language: sourceLanguage,
+  // Long transcripts are cut in batches of about six minutes so each request stays well inside the
+  // server's time limit; each batch only gets the reference text for its own stretch of audio.
+  const buildSmartSubtitles = async ({ words, reference, sourceLanguage, target, onProgress = () => {} }) => {
+    const parts = Array.isArray(reference) ? reference : [];
+    const batches = batchWords(words);
+    let done = 0;
+    const results = await runLimited(batches, 2, async (batch) => {
+      const a = batch[0].start, b = batch[batch.length - 1].end;
+      const response = await translateText({
+        mode: "subtitles",
+        target_language: target,
+        dialect,
+        words: batch,
+        reference_parts: parts.filter((p) => p.end > a - 3 && p.start < b + 3),
+        reference_text: typeof reference === "string" ? reference : "",
+        source_language: sourceLanguage,
+      });
+      if (response.data?.error) throw new Error(response.data.error);
+      onProgress(++done, batches.length);
+      return { srt: response.data.subtitles, offset: 0 };
     });
-    if (response.data?.error) throw new Error(response.data.error);
-    return response.data.subtitles;
+    return joinSrt(results);
   };
 
   const processVideo = async () => {
@@ -188,55 +251,74 @@ export default function Subtitles() {
     setEditedSubtitles("");
     setGeneratedSrt("");
     setTimedWords(null);
-    setReferenceText("");
+    setReferenceText([]);
     setTranscriptionInfo(null);
 
     try {
-      // 1. Extract a compact speech track in the browser.
-      let uploadFile = file;
+      // 1. Extract the speech track in the browser, split into ~5-minute parts at quiet moments.
+      let parts;
       try {
-        const extracted = await extractSpeechAudio(file, ({ stage, progress }) => {
+        const extracted = await extractSpeechParts(file, ({ stage, progress }) => {
           setStepDetail(stage === "encoding" ? `Compressing ${progress}%` : stage === "decoding" ? "Decoding audio" : "Reading file");
         });
-        uploadFile = extracted.file;
+        parts = extracted.parts;
       } catch (extractError) {
         // Fall back to the original file only when it is small enough to send as is.
         if (file.size > TRANSCRIBE_LIMIT_BYTES) throw extractError;
         console.warn("Audio extraction failed, sending the original file:", extractError);
-      }
-      if (uploadFile.size > TRANSCRIBE_LIMIT_BYTES) {
-        throw new Error("This recording is too long to transcribe in one go (about 100 minutes maximum). Please split it into shorter parts.");
+        parts = [{ file, offset: 0, duration: 0 }];
       }
 
-      // 2. Upload.
+      // 2 + 3. Upload and transcribe every part (a few at a time), then join them on one timeline.
       setAgentStep(1);
-      setStepDetail("");
-      const { file_url } = await UploadFile({ file: uploadFile });
-
-      // 3. Transcribe.
-      setAgentStep(2);
-      const response = await transcribeVideo({
-        file_url,
-        filename: uploadFile.name,
-        mime_type: uploadFile.type,
-        transcription_language: transcriptionLanguage,
-        words_per_segment: segmentationMode === "fixed" ? Number(wordsPerSentence) || 0 : 0,
+      setStepDetail(parts.length > 1 ? `${parts.length} parts` : "");
+      let transcribed = 0;
+      const results = await runLimited(parts, PART_CONCURRENCY, async (part, index) => {
+        const { file_url } = await UploadFile({ file: part.file });
+        setAgentStep(2);
+        const response = await transcribeVideo({
+          file_url,
+          filename: part.file.name,
+          mime_type: part.file.type,
+          transcription_language: transcriptionLanguage,
+          words_per_segment: segmentationMode === "fixed" ? Number(wordsPerSentence) || 0 : 0,
+          part_index: index,
+        });
+        if (response.data.error) throw new Error(response.data.error);
+        transcribed += 1;
+        if (parts.length > 1) setStepDetail(`Part ${transcribed} of ${parts.length} done`);
+        return response.data;
       });
-      if (response.data.error) throw new Error(response.data.error);
-      const result = response.data;
-      const words = Array.isArray(result.words) && result.words.length ? result.words : null;
-      setTimedWords(words);
-      setReferenceText(result.reference_text || "");
+
+      const shift = (w, offset) => ({ ...w, start: w.start + offset, end: w.end + offset });
+      const words = results.flatMap((r, i) => (Array.isArray(r.words) ? r.words.map((w) => shift(w, parts[i].offset)) : []));
+      const referenceParts = results.map((r, i) => ({
+        start: parts[i].offset,
+        end: parts[i].offset + (parts[i].duration || r.duration || 0),
+        text: r.reference_text || "",
+      })).filter((p) => p.text && p.end > p.start);
+      const language = (results.find((r) => r.language && r.language !== "unknown") || results[0])?.language || "unknown";
+      const duration = parts.reduce((sum, p, i) => sum + (p.duration || results[i].duration || 0), 0);
+      const result = {
+        subtitles: joinSrt(results.map((r, i) => ({ srt: r.subtitles, offset: parts[i].offset }))),
+        language,
+        duration,
+      };
+      if (!words.length && !result.subtitles) throw new Error("No speech was found in this file.");
+      setTimedWords(words.length ? words : null);
+      setReferenceText(referenceParts);
 
       // 4. Cut subtitles by meaning (smart mode). The quick pause-based cut
       //    from step 3 is kept as a fallback.
       let srt = result.subtitles;
-      if (segmentationMode === "auto" && words) {
+      if (segmentationMode === "auto" && words.length) {
         setAgentStep(3);
+        setStepDetail("");
         try {
           srt = await buildSmartSubtitles({
             words,
-            reference: result.reference_text || "",
+            reference: referenceParts,
+            onProgress: (n, total) => total > 1 && setStepDetail(`Section ${n} of ${total}`),
             sourceLanguage: result.language,
             target: "original",
           });
@@ -307,7 +389,7 @@ export default function Subtitles() {
     setTranscriptionLanguage("auto");
     setSegmentationMode("auto");
     setTimedWords(null);
-    setReferenceText("");
+    setReferenceText([]);
     setGeneratedSrt("");
     setNotice("");
     if (fileInputRef.current) fileInputRef.current.value = '';

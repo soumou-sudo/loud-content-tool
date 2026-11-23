@@ -16,7 +16,8 @@ self.onmessage = (event) => {
       const v = Math.abs(pcm[i]);
       if (v > peak) peak = v;
     }
-    const gain = peak > 0 ? Math.min(8, 0.89 / peak) : 1;
+    // A gain worked out over the whole recording keeps every part at the same level.
+    const gain = Number(event.data.gain) > 0 ? Number(event.data.gain) : peak > 0 ? Math.min(8, 0.89 / peak) : 1;
 
     const encoder = new Mp3Encoder(1, SAMPLE_RATE, BITRATE);
     const parts = [];

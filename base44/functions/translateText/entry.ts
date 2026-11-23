@@ -130,6 +130,11 @@ async function handleSubtitles(base44, body) {
   if (!words.length) return Response.json({ error: 'No timed transcript to build subtitles from.' }, { status: 400 });
 
   const reference = String(body?.reference_text || '').slice(0, MAX_REFERENCE_CHARS).trim();
+  // Long recordings are transcribed in parts; each part's reference text comes with its time span,
+  // so every section gets the reference for the audio it actually covers.
+  const referenceParts = (Array.isArray(body?.reference_parts) ? body.reference_parts : []).slice(0, 200)
+    .map((r) => ({ start: Number(r?.start) || 0, end: Number(r?.end) || 0, text: String(r?.text || '').slice(0, 40000).trim() }))
+    .filter((r) => r.text && r.end > r.start);
   const sourceLanguage = String(body?.source_language || '').slice(0, 40).replace(/[^\p{L}\s-]/gu, '').trim();
   const dialect = targetKey === 'arabic' ? (DIALECTS[body?.dialect] || DIALECTS.msa) : '';
   const maxChars = DENSE_SCRIPTS.has(targetKey) ? 18 : 42;
@@ -149,7 +154,7 @@ async function handleSubtitles(base44, body) {
       dialect,
       sourceLanguage,
       maxChars,
-      reference: sliceReference(reference, from, to),
+      reference: referenceParts.length ? referenceForSpan(referenceParts, chunk.words) : sliceReference(reference, from, to),
     });
   });
 
@@ -200,6 +205,19 @@ function chunkWords(words) {
   return chunks;
 }
 
+function referenceForSpan(parts, words) {
+  const a = words[0].start;
+  const b = words[words.length - 1].end;
+  return parts
+    .filter((p) => p.end > a - 3 && p.start < b + 3)
+    .map((p) => {
+      const span = p.end - p.start;
+      return sliceReference(p.text, Math.max(0, (a - p.start) / span), Math.min(1, (b - p.start) / span));
+    })
+    .join('\n')
+    .slice(0, 12000);
+}
+
 function sliceReference(reference, fromRatio, toRatio) {
   if (!reference) return '';
   const len = reference.length;
@@ -235,7 +253,7 @@ async function cutChunk(base44, opts) {
       continue;
     }
 
-    const problems = findProblems(repaired.cues, chunk.words, maxChars);
+    const problems = [...findProblems(repaired.cues, chunk.words, maxChars), ...findDroppedSpeech(repaired.cues, chunk.words, opts.targetKey)];
     if (!best || problems.length + repaired.fixes < best.score) {
       best = { cues: repaired.cues, score: problems.length + repaired.fixes };
     }
@@ -247,7 +265,18 @@ async function cutChunk(base44, opts) {
     ].filter(Boolean).join('\n');
   }
 
-  if (!best) throw new Error('Could not build subtitles for part of this transcript.');
+  if (!best) {
+    // The model never returned a usable answer for this section. For same-language subtitles the
+    // spoken words themselves are the safe answer: cut them on pauses rather than lose the section.
+    if (opts.targetKey !== 'original') throw new Error('Could not build subtitles for part of this transcript.');
+    best = { cues: pauseCues(chunk.words, maxChars), score: 0 };
+  }
+
+  // Same-language subtitles must contain what was said. Any cue still missing most of its words
+  // after the retries shows the recognised words instead of the model's shortened line.
+  if (opts.targetKey === 'original') {
+    best.cues = best.cues.map((cue) => (dropsSpeech(cue, chunk.words) ? { ...cue, text: rawText(chunk.words, cue.from, cue.to) } : cue));
+  }
 
   // Last resort for any line still too long: split it in two at the most
   // natural point, never into a two-line subtitle.
@@ -399,7 +428,12 @@ function repairCoverage(cues, n) {
     if (to < expected) { fixes += 1; continue; } // fully overlapped: drop
     if (from !== expected) {
       fixes += 1;
-      if (from > expected && out.length) out[out.length - 1].to = from - 1; // gap: previous cue absorbs it
+      if (from > expected && out.length) {
+        // Gap: the words in between were skipped. The previous cue absorbs their time, and the
+        // coverage check flags it so the answer is retried (and same-language text is restored).
+        out[out.length - 1].to = from - 1;
+        fixes += 2;
+      }
       else from = expected;
     }
     out.push({ from, to, text: cue.text });
@@ -414,6 +448,47 @@ function repairCoverage(cues, n) {
     fixes += 1;
   }
   return { cues: out, fixes };
+}
+
+const rawText = (words, from, to) => words.slice(from, to + 1).map((w) => w.text).join(' ');
+const countWords = (text) => String(text).split(/\s+/).filter(Boolean).length;
+
+// A same-language cue that covers many spoken words but shows only a few of them has dropped speech.
+function dropsSpeech(cue, words) {
+  const spoken = cue.to - cue.from + 1;
+  return spoken >= 5 && countWords(cue.text) < spoken * 0.5;
+}
+
+function findDroppedSpeech(cues, words, targetKey) {
+  const problems = [];
+  cues.forEach((cue) => {
+    const spoken = cue.to - cue.from + 1;
+    const label = `Cue ${cue.from}-${cue.to} "${cue.text}"`;
+    if (targetKey === 'original') {
+      if (dropsSpeech(cue, words)) problems.push(`${label} covers ${spoken} spoken words but its text has only ${countWords(cue.text)}. Subtitle everything that is said: split it into more cues instead of dropping words.`);
+    } else {
+      const source = [...rawText(words, cue.from, cue.to)].length;
+      if (spoken >= 8 && [...cue.text].length < source * 0.3) problems.push(`${label} is far shorter than the ${spoken} words it covers. Translate everything that is said: split it into more cues instead of dropping content.`);
+    }
+  });
+  return problems;
+}
+
+// Pause-based cues from the raw words, used only when the model fails for a whole section.
+function pauseCues(words, maxChars) {
+  const cues = [];
+  let from = 0;
+  for (let i = 0; i < words.length; i += 1) {
+    const text = rawText(words, from, i);
+    const next = words[i + 1];
+    const pause = next ? next.start - words[i].end : 1;
+    const tooLong = next && [...`${text} ${next.text}`].length > maxChars;
+    if (!next || pause >= 0.45 || tooLong || /[.!?؟…]$/.test(words[i].text)) {
+      cues.push({ from, to: i, text });
+      from = i + 1;
+    }
+  }
+  return cues;
 }
 
 function findProblems(cues, words, maxChars) {
