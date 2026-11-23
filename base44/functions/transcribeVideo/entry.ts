@@ -113,64 +113,64 @@ export default async function(req) {
 
     const openai = new OpenAI({ apiKey: secrets.get('OPENAI_API_KEY') });
 
-    // Two passes on the same audio, in parallel:
-    // - whisper-1 gives exact word timings (gpt-4o models cannot).
-    // - gpt-4o-transcribe gives a more accurate text, especially for Arabic
-    //   dialects; the subtitle step uses it to correct misheard words.
-    // No `prompt` is sent: Whisper treats the prompt as preceding transcript text,
-    // which makes it echo/loop and duplicate segments until the end of the file.
-    const [whisperResult, referenceResult] = await Promise.allSettled([
+    // 1. ElevenLabs Scribe, when its key is set: the most accurate engine for Arabic dialects
+    //    and code-switched speech, and it returns its own word timings.
+    const scribe = await transcribeWithScribe(mediaFile, safeName, requestedLanguage);
+    if (scribe && scribe.words.length) {
+      return respond(scribe.words, scribe.text, scribe.duration, scribe.language, 'scribe', wordsPerSegment);
+    }
+
+    // 2. OpenAI, three passes on the same audio in parallel:
+    //    - gpt-4o-transcribe-diarize: accurate text with real start/end times per utterance.
+    //    - gpt-4o-transcribe: accurate text only (used if the diarize model is unavailable).
+    //    - whisper-1: exact word timings, but it often mishears or invents text on Arabic
+    //      ("اشتركوا في القناة"), so its words are only trusted when they agree with the others.
+    // No `prompt` is sent: Whisper treats the prompt as preceding transcript text.
+    const lang = requestedLanguage ? { language: requestedLanguage } : {};
+    const [whisperResult, diarizeResult, textResult] = await Promise.allSettled([
       openai.audio.transcriptions.create({
-        file: await toFile(mediaFile, safeName),
-        model: 'whisper-1',
-        temperature: 0,
-        response_format: 'verbose_json',
-        timestamp_granularities: ['word', 'segment'],
-        ...(requestedLanguage ? { language: requestedLanguage } : {}),
+        file: await toFile(mediaFile, safeName), model: 'whisper-1', temperature: 0,
+        response_format: 'verbose_json', timestamp_granularities: ['word', 'segment'], ...lang,
       }),
+      transcribeDiarized(mediaFile, safeName, requestedLanguage),
       openai.audio.transcriptions.create({
-        file: await toFile(mediaFile, safeName),
-        model: 'gpt-4o-transcribe',
-        response_format: 'text',
-        ...(requestedLanguage ? { language: requestedLanguage } : {}),
+        file: await toFile(mediaFile, safeName), model: 'gpt-4o-transcribe', response_format: 'text', ...lang,
       }),
     ]);
 
-    if (whisperResult.status === 'rejected') throw whisperResult.reason;
-    const transcription = whisperResult.value;
-    const referenceText = referenceResult.status === 'fulfilled'
-      ? String(typeof referenceResult.value === 'string' ? referenceResult.value : referenceResult.value?.text || '').trim()
-      : '';
-    if (referenceResult.status === 'rejected') {
-      console.error('Reference transcription failed:', referenceResult.reason?.message || referenceResult.reason);
-    }
+    const whisper = whisperResult.status === 'fulfilled' ? whisperResult.value : null;
+    const diarized = diarizeResult.status === 'fulfilled' ? diarizeResult.value : null;
+    if (whisperResult.status === 'rejected') console.error('Whisper failed:', whisperResult.reason?.message || whisperResult.reason);
+    if (diarizeResult.status === 'rejected') console.error('Diarized transcription failed:', diarizeResult.reason?.message || diarizeResult.reason);
+    if (textResult.status === 'rejected') console.error('Reference transcription failed:', textResult.reason?.message || textResult.reason);
+    const plainText = textResult.status === 'fulfilled'
+      ? String(typeof textResult.value === 'string' ? textResult.value : textResult.value?.text || '').trim() : '';
+    const referenceText = plainText || diarized?.text || '';
+    if (!whisper && !diarized && !referenceText) throw whisperResult.reason || new Error('Transcription failed.');
 
-    const allSegments = transcription.segments || [];
+    const duration = Number(whisper?.duration) || Number(diarized?.duration) || 0;
+    const allSegments = (whisper?.segments || []).filter((seg) => !isHallucination(seg.text));
     const rawSegments = dropHallucinatedSegments(allSegments);
-    const timedWords = buildTimedWords(transcription.words || [], allSegments, rawSegments);
-    let segments;
-    if (timedWords.length) {
-      // Word-level timing: lines break on real pauses in the audio.
-      const cues = wordsPerSegment > 0 ? chunkWordsByCount(timedWords, wordsPerSegment) : buildPauseAwareCues(timedWords);
-      segments = dropRepeatedSegments(cues.map(wordsToCue).map((cue, i, arr) => extendCue(cue, arr[i + 1])));
-    } else {
-      const normalizedSegments = ensureMixedLanguageSegments(rawSegments);
-      const smartSegments = splitOverlongSegments(buildSmartSegments(normalizedSegments));
-      const withoutRepeats = dropRepeatedSegments(smartSegments);
-      segments = wordsPerSegment > 0 ? splitSegmentsByWordCount(withoutRepeats, wordsPerSegment) : withoutRepeats;
+    const whisperWords = buildTimedWords(whisper?.words || [], whisper?.segments || [], rawSegments);
+
+    // Trust Whisper's words only when they cover most of what the accurate models heard.
+    const refCount = countWords(referenceText);
+    const whisperOk = whisperWords.length >= 3 && (refCount < 5 || whisperWords.length >= refCount * 0.6);
+    let words = whisperWords;
+    let engine = 'whisper';
+    if (!whisperOk) {
+      if (diarized?.segments?.length) {
+        words = wordsFromSegments(diarized.segments);
+        engine = 'diarize';
+      } else if (referenceText) {
+        const speech = rawSegments.length
+          ? { start: Number(rawSegments[0].start) || 0, end: Number(rawSegments[rawSegments.length - 1].end) || duration }
+          : { start: 0, end: duration || refCount * 0.45 };
+        words = wordsFromSegments([{ start: speech.start, end: Math.max(speech.end, speech.start + 1), text: referenceText }]);
+        engine = 'reference';
+      }
     }
-    const finalSegments = segments.length > 0
-      ? segments
-      : buildFallbackSegments(transcription.text, transcription.duration);
-    return Response.json({
-      success: true,
-      subtitles: toSrt(finalSegments),
-      duration: transcription.duration || 0,
-      language: transcription.language || 'unknown',
-      words: timedWords.map(({ text, start, end }) => ({ text, start, end })),
-      reference_text: referenceText,
-      engine: 'whisper',
-    });
+    return respond(words, referenceText, duration, whisper?.language || requestedLanguage || 'unknown', engine, wordsPerSegment);
   } catch (error) {
     console.error('Transcription error:', error);
 
@@ -191,6 +191,107 @@ export default async function(req) {
     }
 
     return Response.json({ error: 'Transcription failed. Please try again.' }, { status: 500 });
+  }
+}
+
+function respond(timedWords, referenceText, duration, language, engine, wordsPerSegment) {
+  const words = timedWords.map((w) => ({ ...w, language: w.language || inferLanguageFromText(w.text) }));
+  let segments = [];
+  if (words.length) {
+    const cues = wordsPerSegment > 0 ? chunkWordsByCount(words, wordsPerSegment) : buildPauseAwareCues(words);
+    segments = dropRepeatedSegments(cues.map(wordsToCue).map((cue, i, arr) => extendCue(cue, arr[i + 1])));
+  }
+  const finalSegments = segments.length ? segments : buildFallbackSegments(referenceText, duration);
+  return Response.json({
+    success: true,
+    subtitles: toSrt(finalSegments),
+    duration: duration || 0,
+    language: language || 'unknown',
+    words: words.map(({ text, start, end }) => ({ text, start, end })),
+    reference_text: referenceText,
+    engine,
+  });
+}
+
+
+// Lines Whisper invents on silence or music, mostly learned from YouTube captions.
+const HALLUCINATION_PATTERNS = [
+  /اشتركوا?\s*(في|ب)?\s*(ال)?قنا[ةه]/, /لا\s*تنس(وا)?\s*(ال)?اشتراك/, /ترجمة\s+نانسي/, /شكرا\s*(لكم\s*)?(على|ل)\s*(ال)?مشاهد[ةه]/,
+  /subscribe to (the|my|our) channel/i, /thanks? (you )?for watching/i, /^\W*(you|bye)\W*$/i, /amara\.org/i,
+];
+function isHallucination(text) {
+  const t = String(text || '').trim();
+  return !t || HALLUCINATION_PATTERNS.some((re) => re.test(t)) && countWords(t) <= 8;
+}
+
+// Turns timed utterances into timed words: each word gets a share of its utterance's time in
+// proportion to its length. Accurate to well under a second, which is what subtitles need.
+function wordsFromSegments(segments) {
+  const out = [];
+  for (const seg of segments) {
+    const tokens = String(seg.text || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+    const start = Number(seg.start) || 0;
+    const end = Math.max(Number(seg.end) || 0, start + 0.3 * tokens.length);
+    if (!tokens.length) continue;
+    const weights = tokens.map((t) => [...t].length + 1);
+    const total = weights.reduce((a, b) => a + b, 0);
+    let t = start;
+    tokens.forEach((text, i) => {
+      const span = ((end - start) * weights[i]) / total;
+      out.push({ text, start: t, end: t + span * 0.92 });
+      t += span;
+    });
+  }
+  return out;
+}
+
+// gpt-4o-transcribe-diarize returns accurate text with start/end times per utterance.
+// Called directly so it doesn't depend on the SDK version knowing the new response format.
+async function transcribeDiarized(mediaFile, filename, languageCode) {
+  const form = new FormData();
+  form.append('file', mediaFile, filename);
+  form.append('model', 'gpt-4o-transcribe-diarize');
+  form.append('response_format', 'diarized_json');
+  form.append('chunking_strategy', 'auto');
+  if (languageCode) form.append('language', languageCode);
+  const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secrets.get('OPENAI_API_KEY')}` },
+    body: form,
+    signal: AbortSignal.timeout(240000),
+  });
+  if (!res.ok) throw new Error(`diarize ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  const segments = (data.segments || [])
+    .map((s) => ({ start: Number(s.start) || 0, end: Number(s.end) || 0, text: String(s.text || '').trim() }))
+    .filter((s) => s.text && s.end > s.start);
+  return { text: String(data.text || segments.map((s) => s.text).join(' ')).trim(), segments, duration: Number(data.duration) || 0 };
+}
+
+// ElevenLabs Scribe, used only when an ELEVENLABS_API_KEY secret is set in Base44.
+async function transcribeWithScribe(mediaFile, filename, languageCode) {
+  const apiKey = secrets.get('ELEVENLABS_API_KEY');
+  if (!apiKey) return null;
+  try {
+    const form = new FormData();
+    form.append('file', mediaFile, filename);
+    form.append('model_id', 'scribe_v1');
+    form.append('timestamps_granularity', 'word');
+    form.append('tag_audio_events', 'false');
+    if (languageCode) form.append('language_code', languageCode);
+    const res = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
+      method: 'POST', headers: { 'xi-api-key': apiKey }, body: form, signal: AbortSignal.timeout(240000),
+    });
+    if (!res.ok) { console.error('Scribe failed with status', res.status); return null; }
+    const data = await res.json();
+    const words = (data.words || [])
+      .filter((w) => w.type === 'word' && String(w.text || '').trim())
+      .map((w) => ({ text: String(w.text).trim(), start: Number(w.start) || 0, end: Number(w.end) || 0 }));
+    const duration = words.length ? words[words.length - 1].end : 0;
+    return { words, text: String(data.text || '').trim(), duration, language: data.language_code || languageCode || 'unknown' };
+  } catch (error) {
+    console.error('Scribe error:', error?.message || error);
+    return null;
   }
 }
 
