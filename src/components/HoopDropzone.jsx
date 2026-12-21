@@ -3,9 +3,10 @@ import { motion, useAnimationControls, useReducedMotion } from "framer-motion";
 import { Button } from "@/components/ui/button";
 
 // Upload box played as a basketball shot. A dropped or chosen file lands on the
-// court as a card; grab it and flick it at the hoop. The file is accepted only
-// when the card drops through the rim. A miss sends it back to try again, and
-// rim hits bounce off for real. After a few misses a quiet "skip the shot" link
+// court as a card. Pull it back like a slingshot: a dotted aim line shows where
+// it's headed, and the further you pull, the harder it flies. Let go to shoot.
+// The file is accepted only when the card drops through the rim. A miss sends it
+// back to try again, and rim hits bounce off for real. After a few misses a quiet "skip the shot" link
 // appears so nobody is ever locked out of their work, and people who prefer
 // reduced motion get the file straight away.
 //
@@ -21,8 +22,11 @@ const BOARD_TOP = 112;         // backboard top inside the box
 const RIM_Y = BOARD_TOP + 92 - 6;
 const RIM_CY = RIM_Y + 5;      // rim centre line
 const GRAVITY = 2000;          // px/s²
-const MAX_SPEED = 1800;        // px/s
-const SHOT_ZONE = RIM_CY + 70; // cards can only be held below this line
+const MAX_PULL = 150;          // px: longest slingshot pull
+const POWER = 12;              // launch speed per pixel of pull (px/s)
+const MIN_PULL = 18;           // shorter pulls cancel instead of shooting
+const AIM_REACH = 1.3;          // aim line length per pixel of pull
+const SHOT_ZONE = RIM_CY + 70; // the card rests below this line
 const SKIP_AFTER = 3;
 
 function extOf(name = "") {
@@ -43,6 +47,7 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
   const [score, setScore] = useState(0);
   const [plusOne, setPlusOne] = useState(0);
   const [trail, setTrail] = useState([]);
+  const [aim, setAim] = useState([]);
   const [message, setMessage] = useState("");
   const ballRef = useRef(null);
 
@@ -67,9 +72,9 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
   function place(clientX, clientY) {
     const { r, w, h } = size();
     const st = s.current;
-    const x = clientX != null ? clientX - r.left : Math.max(60, w * 0.16);
-    const y = clientY != null ? clientY - r.top : h - 120;
-    st.home = { x: Math.min(Math.max(x, CARD_W), w - CARD_W), y: Math.min(Math.max(y, SHOT_ZONE + CARD_H / 2), h - 110) };
+    // Rest the card on the shooting line, below where it was dropped, with room to pull back.
+    const x = clientX != null ? clientX - r.left : Math.max(70, w * 0.18);
+    st.home = { x: Math.min(Math.max(x, CARD_W), w - CARD_W), y: Math.min(SHOT_ZONE + 56, h - MAX_PULL * 0.6 - CARD_H / 2) };
     Object.assign(st, { x: st.home.x, y: st.home.y, vx: 0, vy: 0, rot: -6, spin: 0, scale: 1, opacity: 1 });
   }
 
@@ -85,47 +90,63 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
     setMisses(0);
     setTrail([]);
     setPhase("ready");
-    setMessage("Grab the file and flick it into the hoop");
+    setMessage("Pull the file back to aim, let go to shoot");
   }
 
-  // ---- aiming: drag the card, release to throw with the flick's speed ----
+  // ---- aiming: pull the card back like a slingshot; the aim line follows ----
+  const pull = (e) => {
+    const { r } = size();
+    const st = s.current;
+    let dx = e.clientX - r.left - st.home.x, dy = e.clientY - r.top - st.home.y;
+    const d = Math.hypot(dx, dy);
+    if (d > MAX_PULL) { dx *= MAX_PULL / d; dy *= MAX_PULL / d; }
+    // Keep the pulled card inside the court.
+    const { w, h } = size();
+    dx = Math.min(Math.max(dx, CARD_W / 2 - st.home.x), w - CARD_W / 2 - st.home.x);
+    dy = Math.min(dy, h - CARD_H / 2 - st.home.y);
+    return { dx, dy, d: Math.hypot(dx, dy) };
+  };
   const down = (e) => {
     if (phase !== "ready") return;
     e.preventDefault();
     e.currentTarget.setPointerCapture?.(e.pointerId);
-    s.current.samples = [{ x: e.clientX, y: e.clientY, t: performance.now() }];
     setTrail([]);
     setPhase("held");
     setMessage("");
   };
   const move = (e) => {
     if (phase !== "held") return;
-    const { r, w, h } = size();
     const st = s.current;
-    st.x = Math.min(Math.max(e.clientX - r.left, CARD_W / 2), w - CARD_W / 2);
-    st.y = Math.min(Math.max(e.clientY - r.top, SHOT_ZONE), h - CARD_H / 2);
-    st.rot = -6 + (st.x - st.home.x) * 0.05;
-    st.samples.push({ x: e.clientX, y: e.clientY, t: performance.now() });
-    if (st.samples.length > 8) st.samples.shift();
+    const { dx, dy, d } = pull(e);
+    st.x = st.home.x + dx; st.y = st.home.y + dy;
+    st.rot = -6 + dx * 0.08;
+    st.scale = 1 - d / MAX_PULL * 0.08;
     paint();
+    if (d < MIN_PULL) { setAim([]); return; }
+    // Predict the start of the flight. The line grows with the pull (more pull, longer line)
+    // but stops well short of the hoop, so it aims the shot without giving away the landing.
+    const vx = -dx * POWER, vy = -dy * POWER, pts = [], reach = d * AIM_REACH;
+    let len = 0, px = st.home.x, py = st.home.y;
+    for (let t = 0.02; t <= 1.5 && len < reach; t += 0.02) {
+      const x = st.home.x + vx * t, y = st.home.y + vy * t + 0.5 * GRAVITY * t * t;
+      len += Math.hypot(x - px, y - py); px = x; py = y;
+      if (pts.length === 0 || Math.hypot(x - pts[pts.length - 1].x, y - pts[pts.length - 1].y) >= 14) pts.push({ x, y });
+    }
+    setAim(pts);
   };
-  const up = () => {
+  const up = (e) => {
     if (phase !== "held") return;
     const st = s.current;
-    const now = performance.now();
-    const recent = st.samples.filter((p) => now - p.t < 140);
-    const a = recent[0], b = recent[recent.length - 1];
-    const dt = a && b && b.t > a.t ? (b.t - a.t) / 1000 : 0;
-    let vx = dt ? (b.x - a.x) / dt : 0, vy = dt ? (b.y - a.y) / dt : 0;
-    const speed = Math.hypot(vx, vy);
-    if (speed < 250 || vy > -150) { // a gentle let-go or a downward push isn't a shot
+    const { dx, dy, d } = pull(e);
+    setAim([]);
+    st.scale = 1;
+    if (d < MIN_PULL || dy <= 0) { // barely pulled, or pulled upward: no shot
       st.x = st.home.x; st.y = st.home.y; st.rot = -6; paint();
       setPhase("ready");
-      setMessage("Flick it upward toward the hoop");
+      setMessage("Pull it down and back, then let go");
       return;
     }
-    if (speed > MAX_SPEED) { vx *= MAX_SPEED / speed; vy *= MAX_SPEED / speed; }
-    Object.assign(st, { vx, vy, spin: vx * 0.35 });
+    Object.assign(st, { x: st.home.x, y: st.home.y, vx: -dx * POWER, vy: -dy * POWER, spin: -dx * 4 });
     setPhase("flying");
     fly();
   };
@@ -253,7 +274,7 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
       className={`studio-dropzone relative select-none overflow-hidden px-6 pt-8 pb-8 text-center transition-colors ${
         drag ? "border-primary bg-secondary" : "border-input hover:border-primary"
       }`}
-      style={{ minHeight: 500, touchAction: playing ? "none" : "auto" }}
+      style={{ minHeight: 540, touchAction: playing ? "none" : "auto" }}
     >
       <input ref={input} type="file" accept={accept} className="hidden"
         onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; take(f); }} />
@@ -280,6 +301,12 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
         <div className="mx-auto -mt-[6px] h-[10px] rounded-[50%] border-[3px] border-orange-500" style={{ width: HOOP_W }} />
       </div>
 
+      {aim.map((p, i) => (
+        <span key={`aim${i}`} aria-hidden
+          className="pointer-events-none absolute z-10 h-[6px] w-[6px] rounded-full bg-primary"
+          style={{ left: p.x - 3, top: p.y - 3, opacity: 0.9 - (i / aim.length) * 0.75 }} />
+      ))}
+
       {trail.map((p, i) => (
         <span key={p.id} aria-hidden
           className="pointer-events-none absolute h-[5px] w-[5px] rounded-full bg-orange-400"
@@ -288,7 +315,7 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
 
       {playing && (
         <div className="pointer-events-none absolute inset-x-0 border-t border-dashed border-gray-700" style={{ top: SHOT_ZONE }}>
-          <span className="absolute right-3 -top-5 text-[10px] uppercase tracking-wider text-gray-600">Shoot from below the line</span>
+          <span className="absolute right-3 -top-5 text-[10px] uppercase tracking-wider text-gray-600">Pull back to shoot</span>
         </div>
       )}
 
@@ -341,7 +368,7 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
           <>
             <p className={`text-sm ${message.startsWith("Missed") ? "text-orange-400" : "text-gray-400"}`}>{message || "\u00a0"}</p>
             <div className="mt-2 flex items-center justify-center gap-4 text-xs text-gray-500">
-              <button type="button" className="underline-offset-2 hover:text-gray-300 hover:underline" onClick={reset}>
+              <button type="button" className="underline-offset-2 hover:text-gray-300 hover:underline" onClick={() => { setAim([]); reset(); }}>
                 Choose another file
               </button>
               {misses >= SKIP_AFTER && (
