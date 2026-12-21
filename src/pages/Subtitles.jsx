@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import WorkspaceHeading from '@/components/WorkspaceHeading';
+import HoopDropzone from '@/components/HoopDropzone';
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -117,7 +118,6 @@ const LANGUAGES = [
 
 export default function Subtitles() {
   const [file, setFile] = useState(null);
-  const [dragActive, setDragActive] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [agentStep, setAgentStep] = useState(-1);
   const [subtitles, setSubtitles] = useState("");
@@ -167,48 +167,14 @@ export default function Subtitles() {
     base44.auth.isAuthenticated().then(setIsAuthenticated);
   }, []);
 
-  const handleDrag = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.type === "dragenter" || e.type === "dragover") {
-      setDragActive(true);
-    } else if (e.type === "dragleave") {
-      setDragActive(false);
-    }
-  };
-
-  const handleDrop = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setDragActive(false);
-
-    const droppedFile = e.dataTransfer.files[0];
-    if (droppedFile) {
-      validateAndSetFile(droppedFile);
-    }
-  };
-
-  const handleFileInput = (e) => {
-    const selectedFile = e.target.files[0];
-    if (selectedFile) {
-      validateAndSetFile(selectedFile);
-    }
-  };
-
-  const validateAndSetFile = (selectedFile) => {
+  // Returns why a file can't be used, or null when it can.
+  const checkFile = (selectedFile) => {
     const type = selectedFile.type || "";
     const isMedia = supportedFormats.includes(type) || type.startsWith("video/") || type.startsWith("audio/") ||
       /\.(mp4|mov|m4v|mkv|avi|webm|mp3|wav|m4a|aac|ogg|opus|flac)$/i.test(selectedFile.name || "");
-    if (!isMedia) {
-      setError("Please upload a video or audio file (MP4, MOV, MKV, WEBM, MP3, WAV, M4A, AAC, OGG, FLAC).");
-      return;
-    }
-    if (selectedFile.size > MAX_FILE_SIZE_BYTES) {
-      setError(`File is too large. Please upload a file under ${MAX_FILE_SIZE_MB / 1024} GB.`);
-      return;
-    }
-    setFile(selectedFile);
-    setError(null);
+    if (!isMedia) return "Please upload a video or audio file (MP4, MOV, MKV, WEBM, MP3, WAV, M4A, AAC, OGG, FLAC).";
+    if (selectedFile.size > MAX_FILE_SIZE_BYTES) return `File is too large. Please upload a file under ${MAX_FILE_SIZE_MB / 1024} GB.`;
+    return null;
   };
 
   // Long transcripts are cut in batches of about six minutes so each request stays well inside the
@@ -601,35 +567,13 @@ export default function Subtitles() {
             </CardHeader>
             <CardContent>
               {!file ? (
-                <div
-                  onDragEnter={handleDrag}
-                  onDragLeave={handleDrag}
-                  onDragOver={handleDrag}
-                  onDrop={handleDrop}
-                  className={`studio-dropzone px-6 py-14 text-center transition-colors ${
-                    dragActive ? 'border-primary bg-secondary' : 'border-input hover:border-primary'
-                  }`}
-                >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="video/*,audio/*"
-                    onChange={handleFileInput}
-                    className="hidden"
-                  />
-                  <div className="w-12 h-12 border border-border rounded-md flex items-center justify-center mx-auto mb-6">
-                    <Video className="w-8 h-8 text-yellow-400" />
-                  </div>
-                  <h3 className="text-lg font-semibold text-white mb-2">Drop your video or audio here</h3>
-                  <p className="text-gray-400 mb-4">or click to browse</p>
-                  <Button onClick={() => fileInputRef.current?.click()}
-                          className="btn-primary h-11 px-6 font-medium">
-                    Choose File
-                  </Button>
-                  <div className="mt-4 text-sm text-gray-500">
-                    Supported: MP4, MOV, MKV, WEBM, MP3, WAV, M4A, AAC, OGG, FLAC. Max size: {MAX_FILE_SIZE_MB / 1024} GB
-                  </div>
-                </div>
+                <HoopDropzone
+                  accept="video/*,audio/*"
+                  check={checkFile}
+                  onFile={(f) => { setFile(f); setError(null); }}
+                  onError={setError}
+                  hint={`Supported: MP4, MOV, MKV, WEBM, MP3, WAV, M4A, AAC, OGG, FLAC. Max size: ${MAX_FILE_SIZE_MB / 1024} GB`}
+                />
               ) : (
                 <div className="space-y-4">
                   <div className="flex items-center gap-3 p-4 bg-gray-900 rounded-xl border border-gray-700">
