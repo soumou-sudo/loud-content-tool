@@ -1,22 +1,29 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, useAnimationControls, useReducedMotion } from "framer-motion";
 import { Button } from "@/components/ui/button";
 
-// Upload dropzone that turns every upload into a shot at a basketball hoop.
-// A dropped or chosen file flies in an arc from where it was released, drops
-// through the net and scores (+1); a file the tool can't take bounces off the
-// rim instead. The file is only handed over once the shot lands, and people who
-// prefer reduced motion get the file straight away with no animation.
+// Upload box played as a basketball shot. A dropped or chosen file lands on the
+// court as a card; grab it and flick it at the hoop. The file is accepted only
+// when the card drops through the rim. A miss sends it back to try again, and
+// rim hits bounce off for real. After a few misses a quiet "skip the shot" link
+// appears so nobody is ever locked out of their work, and people who prefer
+// reduced motion get the file straight away.
 //
 // Props: check(file) -> error message or null; onFile(file); onError(message);
 // accept: input accept string; hint: small print under the button.
 
 const CARD_W = 52;
 const CARD_H = 64;
-const HOOP_W = 132; // rim width
-const SHOT_MS = 950;
-const BOARD_TOP = 112; // backboard top inside the dropzone
-const RIM_Y = BOARD_TOP + 92 - 6; // top of the rim ellipse
+const RADIUS = 22;             // card treated as a ball of this radius for rim hits
+const HOOP_W = 140;            // rim width
+const RIM_R = 5;               // rim end thickness
+const BOARD_TOP = 112;         // backboard top inside the box
+const RIM_Y = BOARD_TOP + 92 - 6;
+const RIM_CY = RIM_Y + 5;      // rim centre line
+const GRAVITY = 2000;          // px/s²
+const MAX_SPEED = 1800;        // px/s
+const SHOT_ZONE = RIM_CY + 70; // cards can only be held below this line
+const SKIP_AFTER = 3;
 
 function extOf(name = "") {
   const m = /\.([a-z0-9]{2,5})$/i.exec(name);
@@ -26,81 +33,200 @@ function extOf(name = "") {
 export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
   const box = useRef(null);
   const input = useRef(null);
-  const card = useAnimationControls();
+  const cardEl = useRef(null);
   const net = useAnimationControls();
   const reduce = useReducedMotion();
   const [drag, setDrag] = useState(false);
-  const [shot, setShot] = useState(null); // { id, ext, trail: [{x,y}] }
-  const shots = useRef(0);
+  const [ball, setBall] = useState(null);      // { file, ext } waiting on the court
+  const [phase, setPhase] = useState("idle");  // idle | ready | held | flying | scored
+  const [misses, setMisses] = useState(0);
   const [score, setScore] = useState(0);
   const [plusOne, setPlusOne] = useState(0);
-  const busy = useRef(false);
+  const [trail, setTrail] = useState([]);
+  const [message, setMessage] = useState("");
+  const ballRef = useRef(null);
 
-  const hoop = () => {
+  // Physics state lives in a ref so the animation loop never waits on React.
+  const s = useRef({ x: 0, y: 0, vx: 0, vy: 0, rot: 0, spin: 0, home: { x: 0, y: 0 }, samples: [], raf: 0, scale: 1, opacity: 1 });
+
+  const size = () => {
     const r = box.current.getBoundingClientRect();
-    // Rim centre: horizontally centred, fixed distance from the top (matches the layout below).
-    return { w: r.width, h: r.height, x: r.width / 2, y: RIM_Y + 5 };
+    return { r, w: r.width, h: r.height, hx: r.width / 2 };
   };
 
-  async function take(file, clientX, clientY) {
-    if (!file || busy.current) return;
+  const paint = () => {
+    const st = s.current, el = cardEl.current;
+    if (!el) return;
+    el.style.transform = `translate(${st.x - CARD_W / 2}px, ${st.y - CARD_H / 2}px) rotate(${st.rot}deg) scale(${st.scale})`;
+    el.style.opacity = String(st.opacity);
+  };
+
+  useEffect(() => () => cancelAnimationFrame(s.current.raf), []);
+  useEffect(() => { if (ball) paint(); }, [ball, phase]);
+
+  function place(clientX, clientY) {
+    const { r, w, h } = size();
+    const st = s.current;
+    const x = clientX != null ? clientX - r.left : Math.max(60, w * 0.16);
+    const y = clientY != null ? clientY - r.top : h - 120;
+    st.home = { x: Math.min(Math.max(x, CARD_W), w - CARD_W), y: Math.min(Math.max(y, SHOT_ZONE + CARD_H / 2), h - 110) };
+    Object.assign(st, { x: st.home.x, y: st.home.y, vx: 0, vy: 0, rot: -6, spin: 0, scale: 1, opacity: 1 });
+  }
+
+  function take(file, clientX, clientY) {
+    if (!file || phase === "flying" || phase === "scored") return;
     const error = check(file);
-    if (reduce || !box.current) {
-      if (error) onError(error); else onFile(file);
+    if (error) { onError(error); return; }
+    if (reduce) { onFile(file); return; }
+    cancelAnimationFrame(s.current.raf);
+    place(clientX, clientY);
+    ballRef.current = file;
+    setBall({ file, ext: extOf(file.name) });
+    setMisses(0);
+    setTrail([]);
+    setPhase("ready");
+    setMessage("Grab the file and flick it into the hoop");
+  }
+
+  // ---- aiming: drag the card, release to throw with the flick's speed ----
+  const down = (e) => {
+    if (phase !== "ready") return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    s.current.samples = [{ x: e.clientX, y: e.clientY, t: performance.now() }];
+    setTrail([]);
+    setPhase("held");
+    setMessage("");
+  };
+  const move = (e) => {
+    if (phase !== "held") return;
+    const { r, w, h } = size();
+    const st = s.current;
+    st.x = Math.min(Math.max(e.clientX - r.left, CARD_W / 2), w - CARD_W / 2);
+    st.y = Math.min(Math.max(e.clientY - r.top, SHOT_ZONE), h - CARD_H / 2);
+    st.rot = -6 + (st.x - st.home.x) * 0.05;
+    st.samples.push({ x: e.clientX, y: e.clientY, t: performance.now() });
+    if (st.samples.length > 8) st.samples.shift();
+    paint();
+  };
+  const up = () => {
+    if (phase !== "held") return;
+    const st = s.current;
+    const now = performance.now();
+    const recent = st.samples.filter((p) => now - p.t < 140);
+    const a = recent[0], b = recent[recent.length - 1];
+    const dt = a && b && b.t > a.t ? (b.t - a.t) / 1000 : 0;
+    let vx = dt ? (b.x - a.x) / dt : 0, vy = dt ? (b.y - a.y) / dt : 0;
+    const speed = Math.hypot(vx, vy);
+    if (speed < 250 || vy > -150) { // a gentle let-go or a downward push isn't a shot
+      st.x = st.home.x; st.y = st.home.y; st.rot = -6; paint();
+      setPhase("ready");
+      setMessage("Flick it upward toward the hoop");
       return;
     }
-    busy.current = true;
-    const r = box.current.getBoundingClientRect();
-    const { w, h, x: hx, y: hy } = hoop();
-    // Release point: where the file was dropped, or the lower-left corner for the file picker.
-    const x0 = clientX != null ? Math.min(Math.max(clientX - r.left, CARD_W), w - CARD_W) : Math.max(48, w * 0.14);
-    const y0 = clientY != null ? Math.min(Math.max(clientY - r.top, hy + 40), h - CARD_H / 2) : h - CARD_H / 2 - 16;
-    const apexY = Math.max(70, hy - 105);
-    const apexX = x0 + (hx - x0) * 0.62;
-    // Dotted trail along the arc (quadratic Bezier through the apex), shown as the card flies.
-    const trail = Array.from({ length: 11 }, (_, i) => {
-      const t = i / 10;
-      const cx = 2 * apexX - (x0 + hx) / 2, cy = 2 * apexY - (y0 + hy) / 2;
-      return { x: (1 - t) ** 2 * x0 + 2 * (1 - t) * t * cx + t * t * hx, y: (1 - t) ** 2 * y0 + 2 * (1 - t) * t * cy + t * t * (hy - 8) };
-    });
-    setShot({ id: ++shots.current, ext: extOf(file.name), trail });
-    const toCard = (x, y) => ({ x: x - CARD_W / 2, y: y - CARD_H / 2 });
-    const a = toCard(x0, y0), b = toCard(apexX, apexY), c = toCard(hx, hy - 8);
-    await card.set({ ...a, opacity: 1, rotate: -8, scale: 1 });
-    if (!error) {
-      const d = toCard(hx, hy + 70), e = toCard(hx, hy + 150);
-      const flight = card.start({
-        x: [a.x, b.x, c.x, d.x, e.x], y: [a.y, b.y, c.y, d.y, e.y],
-        rotate: [-8, 160, 330, 360, 360], scale: [1, 0.95, 0.72, 0.62, 0.6], opacity: [1, 1, 1, 1, 0],
-        transition: { duration: SHOT_MS / 1000, times: [0, 0.42, 0.7, 0.86, 1], ease: "easeInOut" },
-      });
-      setTimeout(() => {
-        net.start({ scaleY: [1, 1.28, 0.92, 1.04, 1], transition: { duration: 0.45 } });
-        setScore((s) => s + 1);
-        setPlusOne((n) => n + 1);
-      }, SHOT_MS * 0.72);
-      await flight;
-      setShot(null);
-      // Let the +1 land before the dropzone makes way for the file.
-      await new Promise((res) => setTimeout(res, 380));
-      busy.current = false;
-      onFile(file);
-    } else {
-      // Off the rim: clip the front of the hoop, bounce out and fall away.
-      const rim = toCard(hx + HOOP_W / 2 - 6, hy - 14);
-      const out = toCard(Math.min(w - CARD_W / 2, hx + HOOP_W / 2 + 70), hy - 60);
-      const floor = toCard(Math.min(w - CARD_W / 2, hx + HOOP_W / 2 + 110), h + CARD_H);
-      await card.start({
-        x: [a.x, b.x, rim.x, out.x, floor.x], y: [a.y, b.y, rim.y, out.y, floor.y],
-        rotate: [-8, 150, 300, 380, 470], scale: [1, 0.95, 0.75, 0.75, 0.75], opacity: [1, 1, 1, 1, 0],
-        transition: { duration: 1.15, times: [0, 0.38, 0.62, 0.78, 1], ease: "easeInOut" },
-      });
-      net.start({ rotate: [0, -3, 2, 0], transition: { duration: 0.35 } });
-      setShot(null);
-      busy.current = false;
-      onError(error);
-    }
+    if (speed > MAX_SPEED) { vx *= MAX_SPEED / speed; vy *= MAX_SPEED / speed; }
+    Object.assign(st, { vx, vy, spin: vx * 0.35 });
+    setPhase("flying");
+    fly();
+  };
+
+  // ---- flight: gravity, rim bounces, score or miss ----
+  function fly() {
+    const st = s.current;
+    const { w, h, hx } = size();
+    const left = { x: hx - HOOP_W / 2, y: RIM_CY }, right = { x: hx + HOOP_W / 2, y: RIM_CY };
+    let last = performance.now(), lastTrail = 0, dots = [];
+    const step = (now) => {
+      const dt = Math.min(0.032, (now - last) / 1000);
+      last = now;
+      const prevY = st.y;
+      st.vy += GRAVITY * dt;
+      st.x += st.vx * dt;
+      st.y += st.vy * dt;
+      st.rot += st.spin * dt;
+
+      // Rim ends behave like small posts the card can clip and bounce off.
+      for (const p of [left, right]) {
+        const dx = st.x - p.x, dy = st.y - p.y, d = Math.hypot(dx, dy), min = RADIUS * 0.4 + RIM_R;
+        if (d < min && d > 0) {
+          const nx = dx / d, ny = dy / d, dot = st.vx * nx + st.vy * ny;
+          if (dot < 0) { st.vx -= 1.6 * dot * nx; st.vy -= 1.6 * dot * ny; st.spin = -st.spin * 0.7; }
+          st.x = p.x + nx * min; st.y = p.y + ny * min;
+          net.start({ rotate: [0, -2, 1.5, 0], transition: { duration: 0.3 } });
+        }
+      }
+
+      // Score: crossing the rim line on the way down, inside the rim.
+      if (prevY < RIM_CY && st.y >= RIM_CY && st.vy > 0 && st.x > left.x + RIM_R && st.x < right.x - RIM_R) {
+        scored();
+        return;
+      }
+
+      if (now - lastTrail > 45) {
+        lastTrail = now;
+        dots = [...dots.slice(-40), { x: st.x, y: st.y, id: now }];
+        setTrail(dots);
+      }
+      paint();
+
+      // Out of play: off the sides or below the court. Back to the line.
+      if (st.y > h + CARD_H || st.x < -CARD_W * 2 || st.x > w + CARD_W * 2) {
+        missed();
+        return;
+      }
+      st.raf = requestAnimationFrame(step);
+    };
+    st.raf = requestAnimationFrame(step);
   }
+
+  function missed() {
+    const st = s.current;
+    setMisses((m) => m + 1);
+    // The last shot's trail stays on screen (faded) so the next throw can be adjusted.
+    Object.assign(st, { x: st.home.x, y: st.home.y, vx: 0, vy: 0, rot: -6, scale: 0.6, opacity: 0 });
+    paint();
+    const start = performance.now();
+    const pop = (now) => {
+      const t = Math.min(1, (now - start) / 220);
+      st.scale = 0.6 + 0.4 * t; st.opacity = t; paint();
+      if (t < 1) st.raf = requestAnimationFrame(pop);
+    };
+    st.raf = requestAnimationFrame(pop);
+    setPhase("ready");
+    setMessage("Missed! The file didn't go in. Shoot again");
+  }
+
+  function scored() {
+    const st = s.current;
+    const { hx } = size();
+    setTrail([]);
+    setPhase("scored");
+    setMessage("");
+    net.start({ scaleY: [1, 1.3, 0.92, 1.04, 1], transition: { duration: 0.45 } });
+    setScore((n) => n + 1);
+    setPlusOne((n) => n + 1);
+    const x0 = st.x, y0 = st.y, start = performance.now();
+    const sink = (now) => {
+      const t = Math.min(1, (now - start) / 420);
+      st.x = x0 + (hx - x0) * t;
+      st.y = y0 + 95 * t;
+      st.scale = 1 - 0.4 * t;
+      st.opacity = 1 - t * t;
+      st.rot += 4;
+      paint();
+      if (t < 1) { st.raf = requestAnimationFrame(sink); return; }
+      setTimeout(() => { const f = ballRef.current; reset(); if (f) onFile(f); }, 380);
+    };
+    st.raf = requestAnimationFrame(sink);
+  }
+
+  function reset() {
+    cancelAnimationFrame(s.current.raf);
+    ballRef.current = null;
+    setBall(null); setPhase("idle"); setTrail([]); setMessage("");
+  }
+
+  const skip = () => { const f = ballRef.current; reset(); if (f) onFile(f); };
 
   const onDrag = (e) => {
     e.preventDefault();
@@ -115,6 +241,8 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
     take(e.dataTransfer.files?.[0], e.clientX, e.clientY);
   };
 
+  const playing = !!ball;
+
   return (
     <div
       ref={box}
@@ -122,10 +250,10 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
       onDragLeave={onDrag}
       onDragOver={onDrag}
       onDrop={onDrop}
-      className={`studio-dropzone relative overflow-hidden px-6 pt-8 pb-8 text-center transition-colors ${
+      className={`studio-dropzone relative select-none overflow-hidden px-6 pt-8 pb-8 text-center transition-colors ${
         drag ? "border-primary bg-secondary" : "border-input hover:border-primary"
       }`}
-      style={{ minHeight: 470 }}
+      style={{ minHeight: 500, touchAction: playing ? "none" : "auto" }}
     >
       <input ref={input} type="file" accept={accept} className="hidden"
         onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; take(f); }} />
@@ -136,10 +264,14 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
         </div>
       )}
 
-      <h3 className="text-lg font-semibold text-white">Drop your video or audio here</h3>
-      <p className="mt-1 text-sm text-gray-400">{drag ? "Let go to take the shot" : "or take the shot"}</p>
+      <h3 className="mx-auto max-w-[80%] truncate text-lg font-semibold text-white">
+        {playing ? ball.file.name : "Drop your video or audio here"}
+      </h3>
+      <p className="mt-1 text-sm text-gray-400">
+        {playing ? "Score to upload" : drag ? "Let go, then take the shot" : "then take the shot"}
+      </p>
 
-      {/* Hoop: backboard and back of the rim sit behind the flying file; the net and the front of the rim sit in front of it. */}
+      {/* Backboard and the back of the rim sit behind the card; the net and the front of the rim sit in front. */}
       <div aria-hidden className="pointer-events-none absolute left-1/2 -translate-x-1/2" style={{ top: BOARD_TOP, width: 180 }}>
         <div className={`mx-auto rounded-sm border-2 transition-colors ${drag ? "border-primary" : "border-orange-500/80"}`}
           style={{ width: 150, height: 92 }}>
@@ -148,25 +280,37 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
         <div className="mx-auto -mt-[6px] h-[10px] rounded-[50%] border-[3px] border-orange-500" style={{ width: HOOP_W }} />
       </div>
 
-      {shot && shot.trail.map((p, i) => (
-        <motion.span key={`${shot.id}-${i}`} aria-hidden
-          className="pointer-events-none absolute h-[5px] w-[5px] rounded-full bg-orange-400/70"
-          style={{ left: p.x - 2.5, top: p.y - 2.5 }}
-          initial={{ opacity: 0 }} animate={{ opacity: [0, 0.9, 0] }}
-          transition={{ duration: 0.9, delay: (i / 10) * 0.45 }} />
+      {trail.map((p, i) => (
+        <span key={p.id} aria-hidden
+          className="pointer-events-none absolute h-[5px] w-[5px] rounded-full bg-orange-400"
+          style={{ left: p.x - 2.5, top: p.y - 2.5, opacity: (phase === "flying" ? 0.25 + (i / trail.length) * 0.6 : 0.3) }} />
       ))}
 
-      {shot && (
-        <motion.div aria-hidden animate={card} initial={false}
-          className="pointer-events-none absolute left-0 top-0 z-10 flex flex-col items-center justify-end rounded-md border border-gray-300 bg-white pb-2 shadow-lg"
-          style={{ width: CARD_W, height: CARD_H }}>
+      {playing && (
+        <div className="pointer-events-none absolute inset-x-0 border-t border-dashed border-gray-700" style={{ top: SHOT_ZONE }}>
+          <span className="absolute right-3 -top-5 text-[10px] uppercase tracking-wider text-gray-600">Shoot from below the line</span>
+        </div>
+      )}
+
+      {playing && (
+        <div ref={cardEl}
+          onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
+          role="button" aria-label={`Throw ${ball.file.name} into the hoop`}
+          className={`absolute left-0 top-0 z-10 flex flex-col items-center justify-end rounded-md border border-gray-300 bg-white pb-2 shadow-lg ${
+            phase === "ready" ? "cursor-grab" : phase === "held" ? "cursor-grabbing" : "pointer-events-none"
+          }`}
+          style={{ width: CARD_W, height: CARD_H, touchAction: "none", willChange: "transform" }}>
           <div className="absolute left-2 right-3 top-3 space-y-1">
             <div className="h-[3px] rounded bg-gray-200" />
             <div className="h-[3px] rounded bg-gray-200" />
             <div className="h-[3px] w-2/3 rounded bg-gray-200" />
           </div>
-          <span className="rounded-sm bg-red-500 px-1 text-[8px] font-bold leading-[13px] text-white">{shot.ext}</span>
-        </motion.div>
+          <span className="rounded-sm bg-red-500 px-1 text-[8px] font-bold leading-[13px] text-white">{ball.ext}</span>
+          {phase === "ready" && (
+            <motion.span aria-hidden className="pointer-events-none absolute -inset-2 rounded-lg border-2 border-primary/60"
+              animate={{ opacity: [0.2, 0.9, 0.2] }} transition={{ duration: 1.4, repeat: Infinity }} />
+          )}
+        </div>
       )}
 
       <div aria-hidden className="pointer-events-none absolute left-1/2 z-20 -translate-x-1/2" style={{ top: RIM_Y }}>
@@ -192,11 +336,29 @@ export default function HoopDropzone({ check, onFile, onError, accept, hint }) {
           transition={{ duration: 1.1 }}>+1</motion.span>
       )}
 
-      <div className="absolute inset-x-6 bottom-8">
-        <Button onClick={() => input.current?.click()} className="btn-primary h-11 px-6 font-medium">
-          Choose File
-        </Button>
-        {hint && <div className="mt-4 text-sm text-gray-500">{hint}</div>}
+      <div className="absolute inset-x-6 bottom-6" aria-live="polite">
+        {playing ? (
+          <>
+            <p className={`text-sm ${message.startsWith("Missed") ? "text-orange-400" : "text-gray-400"}`}>{message || "\u00a0"}</p>
+            <div className="mt-2 flex items-center justify-center gap-4 text-xs text-gray-500">
+              <button type="button" className="underline-offset-2 hover:text-gray-300 hover:underline" onClick={reset}>
+                Choose another file
+              </button>
+              {misses >= SKIP_AFTER && (
+                <button type="button" className="underline-offset-2 hover:text-gray-300 hover:underline" onClick={skip}>
+                  Skip the shot
+                </button>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <Button onClick={() => input.current?.click()} className="btn-primary h-11 px-6 font-medium">
+              Choose File
+            </Button>
+            {hint && <div className="mt-4 text-sm text-gray-500">{hint}</div>}
+          </>
+        )}
       </div>
     </div>
   );
